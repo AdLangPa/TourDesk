@@ -3018,7 +3018,7 @@ function saveTour(id){
 VIEWS.events={
   render(c,a){
     if(route.id) return this.detail(c,a,route.id);
-    a.innerHTML=canDo('admin')?`<button class="btn primary" onclick="eventForm()">+ New event</button>`:'';
+    a.innerHTML=canDo('admin')&&!inArtistView()?`<button class="btn" onclick="salesImportModal()">⬆ Import ticket sales</button> <button class="btn primary" onclick="eventForm()">+ New event</button>`:(canDo('admin')?`<button class="btn primary" onclick="eventForm()">+ New event</button>`:'');
     let list=[...DB.events].sort((a,b)=>(b.date||'').localeCompare(a.date||''));
     if(inArtistView()) list=list.filter(e=>artistEvents(ARTIST_VIEW).some(ae=>ae.id===e.id));
     c.innerHTML=`
@@ -11451,6 +11451,150 @@ function saveInquiryEdit(){
   if(st!==q.status||note) setInquiryStatus(q.id,st,note); else { syncProposalShowFromInquiry(q); persist(); }
   logActivity('edited an inquiry to','Venue',((get(DB.venues,q.venueId)||{}).name||'')+' ('+(q.artistName||'')+')');
   _iqe=null; closeModal(); render();
+}
+
+/* ---------- Bulk ticket-sales import: rows = report dates, columns = shows, cells = tickets sold ---------- */
+const SI_MONTHS=['jan','feb','mar','apr','may','jun','jul','aug','sep','oct','nov','dec'];
+function siNorm(s){ return String(s||'').normalize('NFD').replace(/[̀-ͯ]/g,'').toLowerCase().replace(/[^a-z0-9]+/g,' ').trim(); }
+function siParse(text){
+  text=String(text||'').replace(/\r\n?/g,'\n').replace(/^﻿/,'').replace(/\n+$/,'');
+  if(!text.trim()) return [];
+  const delim=/\t/.test(text)?'\t':',', rows=[]; let row=[], cur='', q=false;
+  for(let i=0;i<text.length;i++){ const ch=text[i];
+    if(q){ if(ch==='"'){ if(text[i+1]==='"'){ cur+='"'; i++; } else q=false; } else cur+=ch; }
+    else if(ch==='"'&&cur==='') q=true;
+    else if(ch===delim){ row.push(cur); cur=''; }
+    else if(ch==='\n'){ row.push(cur); rows.push(row); row=[]; cur=''; }
+    else cur+=ch;
+  }
+  row.push(cur); rows.push(row);
+  return rows.map(r=>r.map(x=>x.trim()));
+}
+function siDate(s,defYear){
+  s=String(s||'').trim(); if(!s) return '';
+  s=s.replace(/^(mon|tue|wed|thu|fri|sat|sun)[a-z]*,?\s+/i,'');
+  let y,m,d,x;
+  if(x=s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T\s].*)?$/)){ y=+x[1]; m=+x[2]; d=+x[3]; }
+  else if(x=s.match(/^(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?$/)){ m=+x[1]; d=+x[2]; y=x[3]?(+x[3]<100?2000+ +x[3]:+x[3]):defYear; }
+  else if(x=s.match(/^([A-Za-z]{3,9})\.?\s+(\d{1,2})(?:,?\s*(\d{4}))?$/)){ m=SI_MONTHS.indexOf(x[1].slice(0,3).toLowerCase())+1; d=+x[2]; y=x[3]?+x[3]:defYear; }
+  else if(x=s.match(/^(\d{1,2})\s+([A-Za-z]{3,9})\.?(?:,?\s*(\d{4}))?$/)){ m=SI_MONTHS.indexOf(x[2].slice(0,3).toLowerCase())+1; d=+x[1]; y=x[3]?+x[3]:defYear; }
+  else return '';
+  if(!(m>=1&&m<=12&&d>=1&&d<=31)) return '';
+  const dt=new Date(Date.UTC(y,m-1,d)); if(dt.getUTCMonth()!==m-1) return '';
+  return y+'-'+String(m).padStart(2,'0')+'-'+String(d).padStart(2,'0');
+}
+function siNum(s){ const t=String(s==null?'':s).replace(/[$,\s]/g,''); if(t===''||!/^-?\d+(\.\d+)?$/.test(t)) return null; return Math.round(+t); }
+// Work out which event a column header means: "Chester Mar 27" -> city/venue text + month and day of the show
+function siMatchEvent(header){
+  const m=String(header||'').match(/^(.*?)[\s,–-]*([A-Za-z]{3,9})\.?\s+(\d{1,2})\s*$/);
+  let place=header, mon=0, day=0;
+  if(m&&SI_MONTHS.indexOf(m[2].slice(0,3).toLowerCase())>=0){ place=m[1]; mon=SI_MONTHS.indexOf(m[2].slice(0,3).toLowerCase())+1; day=+m[3]; }
+  const pn=siNorm(place); let best=null, bs=0;
+  (DB.events||[]).forEach(e=>{
+    const v=get(DB.venues,e.venueId), hay=siNorm((e.name||'')+' '+(v?(v.name||'')+' '+(v.city||''):''));
+    const placeOk=!!pn&&hay.includes(pn), dateOk=!!(mon&&e.date&&+e.date.slice(5,7)===mon&&+e.date.slice(8,10)===day);
+    const sc=(placeOk?3:0)+(dateOk?2:0);
+    if(sc>bs||(sc===bs&&sc>0&&best&&(e.date||'')>(best.date||''))){ bs=sc; best=e; }
+  });
+  return bs>=3?best:(bs>=2?best:null);
+}
+let _si=null;
+function salesImportModal(){
+  _si={cols:[],ignored:0,dates:0,opts:{mode:'cum',setCurrent:true},defYear:new Date().getFullYear()};
+  openModal('Import ticket sales by date',
+    '<p style="font-size:13px;color:var(--txt2);margin:0 0 8px">Paste a table with <b>dates down the side</b> and <b>one column per show</b> (like “Tickets Sold by Day”): copy the cells from your sheet and paste them here, or choose a CSV file. Rows that don’t start with a date (notes, totals) are ignored, and blank cells are skipped.</p>'
+    +'<textarea id="si-text" rows="6" placeholder="Report date&#9;Chester Mar 27&#9;Kingston Apr 13&#10;2026-11-23&#9;18&#9;&#10;2026-11-24&#9;&#9;" oninput="siRead()" style="width:100%;font-family:monospace;font-size:12px;padding:8px;border:1px solid var(--bord2);border-radius:var(--rad);background:var(--surf);color:var(--txt)"></textarea>'
+    +'<div style="display:flex;gap:10px;align-items:center;margin:6px 0 10px;flex-wrap:wrap"><label class="btn sm" style="cursor:pointer">Choose CSV file…<input type="file" accept=".csv,.tsv,.txt,text/csv,text/plain" style="display:none" onchange="siFile(this)"></label><span class="muted" style="font-size:12px">Excel files: copy the cells and paste them above.</span></div>'
+    +'<div id="si-prev"></div>',
+    '<button class="btn" onclick="closeModal()">Cancel</button><button class="btn primary" id="si-go" onclick="siApply()" disabled>Import</button>');
+  const m=document.querySelector('#modal-root .modal'); if(m) m.style.width='900px';
+}
+function siFile(inp){ const f=inp.files&&inp.files[0]; if(!f) return; const r=new FileReader(); r.onload=()=>{ document.getElementById('si-text').value=String(r.result||''); siRead(); }; r.readAsText(f); }
+function siRead(){
+  const rows=siParse((document.getElementById('si-text')||{}).value||''); _si.cols=[]; _si.ignored=0; _si.dates=0;
+  if(rows.length<2){ siRender(); return; }
+  const head=rows[0], ym=String(head[0]||'').match(/(20\d\d)/); _si.defYear=ym?+ym[1]:new Date().getFullYear();
+  const byCol=[]; const dset=new Set();
+  rows.slice(1).forEach(r=>{
+    const ds=siDate(r[0],_si.defYear); if(!ds){ if(r.some(x=>x)) _si.ignored++; return; }
+    dset.add(ds);
+    for(let j=1;j<head.length;j++){ const n=siNum(r[j]); if(n==null) continue; (byCol[j]=byCol[j]||{})[ds]=n; }
+  });
+  _si.dates=dset.size;
+  for(let j=1;j<head.length;j++){
+    if(!head[j]) continue; const pts=Object.keys(byCol[j]||{}).sort().map(d=>({date:d,val:byCol[j][d]}));
+    const ev=siMatchEvent(head[j]);
+    _si.cols.push({j,header:head[j],pts,eid:ev?ev.id:'',use:!!ev&&pts.length>0});
+  }
+  siRender();
+}
+function siEvOptions(sel){
+  return '<option value="">— choose a show —</option>'+DB.events.slice().sort((a,b)=>(a.date||'9').localeCompare(b.date||'9')).map(e=>'<option value="'+e.id+'" '+(e.id===sel?'selected':'')+'>'+esc((e.date||'no date')+' · '+(e.name||''))+'</option>').join('');
+}
+function siSeries(c){
+  let pts=c.pts.map(p=>({...p}));
+  if(_si.opts.mode==='daily'){ let run=0; pts=pts.map(p=>{ run+=p.val; return {date:p.date,val:run}; }); }
+  return pts;
+}
+function siRender(){
+  const host=document.getElementById('si-prev'), go=document.getElementById('si-go'); if(!host) return;
+  if(!_si.cols.length){ host.innerHTML='<p class="muted" style="font-size:13px">Nothing read yet. The first row should hold the show names, and the first column the dates.</p>'; if(go) go.disabled=true; return; }
+  const inp='padding:6px 8px;border:1px solid var(--bord2);border-radius:var(--rad);background:var(--surf);color:var(--txt);font-size:12px;max-width:100%';
+  let n=0, days=0;
+  const rows=_si.cols.map((c,i)=>{
+    const s=siSeries(c), last=s[s.length-1], ev=get(DB.events,c.eid);
+    let dips=0; for(let k=1;k<s.length;k++) if(s[k].val<s[k-1].val) dips++;
+    if(c.use&&c.eid&&s.length){ n++; days+=s.length; }
+    return '<tr><td style="width:28px"><input type="checkbox" '+(c.use?'checked':'')+' '+(s.length?'':'disabled')+' aria-label="Import '+esc(c.header)+'" onchange="_si.cols['+i+'].use=this.checked;siRender()"></td>'
+      +'<td><b style="font-weight:600">'+esc(c.header)+'</b></td>'
+      +'<td><select onchange="_si.cols['+i+'].eid=this.value;_si.cols['+i+'].use=!!this.value;siRender()" style="'+inp+'">'+siEvOptions(c.eid)+'</select>'+(!c.eid?'<div style="font-size:11px;color:var(--amber)">No matching show — pick one or leave it out</div>':'')+'</td>'
+      +'<td class="num">'+s.length+' day'+(s.length===1?'':'s')+'</td>'
+      +'<td class="num">'+(last?'<b>'+last.val+'</b> <span class="muted" style="font-size:11px">on '+esc(fmtDate(last.date))+'</span>':'—')+(dips?'<div style="font-size:11px;color:var(--amber)" title="A running total went down between two dates (refunds or adjustments?)">'+dips+' dip'+(dips===1?'':'s')+'</div>':'')+'</td></tr>';
+  }).join('');
+  host.innerHTML='<div class="sec-label">Match columns to shows</div><div style="overflow-x:auto"><table class="tbl"><thead><tr><th></th><th>Column</th><th>Show in TourDesk</th><th class="num">Dates</th><th class="num">Latest total</th></tr></thead><tbody>'+rows+'</tbody></table></div>'
+    +'<p class="muted" style="font-size:12px;margin:6px 0">Read '+_si.dates+' report date'+(_si.dates===1?'':'s')+(_si.ignored?' · '+_si.ignored+' row'+(_si.ignored===1?'':'s')+' without a date ignored':'')+' · dates without a year use '+_si.defYear+'.</p>'
+    +'<div class="sec-label" style="margin-top:10px">How to read the numbers</div>'
+    +'<label style="display:flex;gap:8px;font-size:13px;margin:4px 0;cursor:pointer"><input type="radio" name="si-mode" '+(_si.opts.mode==='cum'?'checked':'')+' onchange="_si.opts.mode=\'cum\';siRender()"> Running totals — each number is all tickets sold so far</label>'
+    +'<label style="display:flex;gap:8px;font-size:13px;margin:4px 0;cursor:pointer"><input type="radio" name="si-mode" '+(_si.opts.mode==='daily'?'checked':'')+' onchange="_si.opts.mode=\'daily\';siRender()"> New tickets that day — add them up to get running totals</label>'
+    +'<label style="display:flex;gap:8px;font-size:13px;margin:8px 0 4px;cursor:pointer"><input type="checkbox" '+(_si.opts.setCurrent?'checked':'')+' onchange="_si.opts.setCurrent=this.checked"> Also update each show’s current tickets sold to its latest total (feeds projections)</label>'
+    +'<p class="muted" style="font-size:12px;margin:4px 0">Dates you already recorded for a show are replaced by the imported number; other dates are kept.</p>';
+  if(go){ go.disabled=!n; go.textContent=n?'Import '+days+' data point'+(days===1?'':'s')+' for '+n+' show'+(n===1?'':'s'):'Import'; }
+}
+// Spread a total across a show's price tiers by their allocation, so history and revenue stay consistent
+function siTierSplit(e,total){
+  const tiers=(e.pricing&&e.pricing.tiers||[]).filter(t=>t.name&&t.base>0);
+  if(tiers.length>1){
+    const alloc=tiers.reduce((s,t)=>s+(+t.count||0),0)||tiers.length; const out={}; let left=total;
+    tiers.forEach((t,i)=>{ const share=i===tiers.length-1?left:Math.min(left,Math.round(total*((+t.count||1)/alloc))); out[i]=share; left-=share; });
+    return {tierSold:out,revenue:tiers.reduce((s,t,i)=>s+(out[i]||0)*(+t.base||0),0)};
+  }
+  return {tierSold:{0:total},revenue:total*(+(e.pricing&&e.pricing.base)||0)};
+}
+function siApply(){
+  const used={}, res=[];
+  _si.cols.filter(c=>c.use&&c.eid).forEach(c=>{
+    const e=get(DB.events,c.eid); if(!e) return;
+    const s=siSeries(c); if(!s.length) return;
+    e.projection=e.projection||{ticketsEst:defaultEstimate(e),expenses:[]};
+    const st=e.projection.salesTracker=e.projection.salesTracker||{tierSold:{},comps:+e.comps||0,lastUpdated:null};
+    st.history=st.history||[]; let replaced=0;
+    s.forEach(p=>{
+      const sp=siTierSplit(e,p.val), entry={date:p.date,tierSold:sp.tierSold,comps:+st.comps||0,totalSold:p.val,totalRevenue:sp.revenue,imported:true};
+      const i=st.history.findIndex(h=>h.date===p.date); if(i>=0){ st.history[i]=entry; replaced++; } else st.history.push(entry);
+    });
+    st.history.sort((a,b)=>a.date<b.date?-1:a.date>b.date?1:0);
+    const last=s[s.length-1], newest=st.history[st.history.length-1];
+    let setCur=false;
+    if(_si.opts.setCurrent&&newest&&newest.date===last.date){ st.tierSold=Object.assign({},siTierSplit(e,last.val).tierSold); st.lastUpdated=new Date().toISOString(); syncSalesTracker(e); setCur=true; }
+    res.push({name:e.name,n:s.length,replaced,latest:last.val,date:last.date,setCur});
+    used[e.id]=1;
+  });
+  if(!res.length) return;
+  logActivity('imported ticket sales for',(res.length===1?'Event':'Events'),res.map(r=>r.name).join(', ').slice(0,120));
+  persist();
+  const body='<p style="font-size:14px;margin:0 0 8px">✓ Imported sales for '+res.length+' show'+(res.length===1?'':'s')+'.</p><table class="tbl"><thead><tr><th>Show</th><th class="num">Dates</th><th class="num">Latest total</th></tr></thead><tbody>'
+    +res.map(r=>'<tr><td>'+esc(r.name)+'</td><td class="num">'+r.n+(r.replaced?' <span class="muted" style="font-size:11px">('+r.replaced+' replaced)</span>':'')+'</td><td class="num"><b>'+r.latest+'</b> <span class="muted" style="font-size:11px">'+esc(fmtDate(r.date))+(r.setCur?' · now current':'')+'</span></td></tr>').join('')+'</tbody></table>';
+  openModal('Ticket sales imported',body,'<button class="btn primary" onclick="closeModal();render()">Done</button>');
 }
 
 /* ---------- VIEW: OUTREACH ---------- */
