@@ -9299,9 +9299,9 @@ VIEWS.settings={
       </div>
       <div class="sec" style="max-width:640px">
         <div class="sec-label">Venue inquiry emails</div>
-        <p style="font-size:13px;color:var(--txt2);line-height:1.6;margin-bottom:12px">The inquiry generator opens Gmail as this account. It must be signed in to Gmail in your browser.</p>
+        <p style="font-size:13px;color:var(--txt2);line-height:1.6;margin-bottom:12px">The inquiry generator opens a Gmail draft in whichever Google account is signed in to Gmail in your browser. Nothing is sent until you press Send.</p>
         <div class="row2">
-          <div class="field"><label>Send from</label><input id="set-iq-from" type="email" value="${esc(inquiryFrom())}"></div>
+          <div class="field"><label>Contact email shown in the email signature</label><input id="set-iq-from" type="email" value="${esc(inquiryFrom())}"></div>
           <div class="field"><label>CC</label><input id="set-iq-cc" type="email" value="${esc(inquiryCc())}"></div>
         </div>
         <button class="btn sm" onclick="saveInquirySettings()">Save inquiry settings</button>
@@ -10594,8 +10594,8 @@ function viTemplateChanged(manual){
   document.getElementById('vi-subj-opts-wrap').style.display=(t&&(t.subjects||[]).length)?'':'none';
   document.getElementById('vi-go').textContent=t?'📋 Copy email & open Gmail':'✉ Open in Gmail';
   document.getElementById('vi-howto').innerHTML=t
-    ?'Copies the formatted email, then opens Gmail from <b>'+esc(inquiryFrom())+'</b>'+(inquiryCc()?', cc <b>'+esc(inquiryCc())+'</b>':'')+', with the subject filled in. Click in the message and paste (Ctrl/Cmd+V). Yellow text is a blank you haven\'t filled.'
-    :'Opens Gmail in a new tab from <b>'+esc(inquiryFrom())+'</b>'+(inquiryCc()?', cc <b>'+esc(inquiryCc())+'</b>':'')+'. Nothing is sent until you press Send in Gmail. Change these addresses in Settings.';
+    ?'Copies the formatted email, then opens Gmail in the account you\'re signed in to'+(inquiryCc()?', cc <b>'+esc(inquiryCc())+'</b>':'')+', with the subject filled in. Click in the message and paste (Ctrl/Cmd+V). Yellow text is a blank you haven\'t filled.'
+    :'Opens Gmail in a new tab, in the account you\'re signed in to'+(inquiryCc()?', cc <b>'+esc(inquiryCc())+'</b>':'')+'. Nothing is sent until you press Send in Gmail. Change the CC in Settings.';
   if(t){ _viEdited.subject=false; viRenderTplFields(); }
   viPreview();
 }
@@ -12421,8 +12421,8 @@ function bulkRenderQueue(){
   const done=ids.filter(id=>_bulk.opened[id]).length;
   const nextId=ids.find(id=>!_bulk.opened[id]);
   body.innerHTML='<p style="font-size:13px;line-height:1.55;margin-bottom:10px">'+(tpl
-      ?'Press <b>Copy & open</b> for each venue. The email for that venue is copied, and a Gmail draft opens from <b>'+esc(inquiryFrom())+'</b> with To, CC and Subject filled in. Click in the message and paste (Ctrl/Cmd+V), then Send.'
-      :'Press <b>Open</b> for each venue. A Gmail draft opens from <b>'+esc(inquiryFrom())+'</b> with the full email ready. Check it and press Send.')
+      ?'Press <b>Copy & open</b> for each venue. The email for that venue is copied, and a Gmail draft opens in your signed-in account with To, CC and Subject filled in. Click in the message and paste (Ctrl/Cmd+V), then Send.'
+      :'Press <b>Open</b> for each venue. A Gmail draft opens in your signed-in account with the full email ready. Check it and press Send.')
     +' Each one is logged in Outreach as you open it.</p>'
     +'<div class="bk-progress"><div style="width:'+Math.round(done/ids.length*100)+'%"></div></div>'
     +'<p class="muted" style="font-size:12px;margin:4px 0 10px">'+done+' of '+ids.length+' opened</p>'
@@ -13074,7 +13074,8 @@ function gmailComposeUrl(o){
   if(o.cc) p.push('cc='+encodeURIComponent(o.cc));
   p.push('su='+encodeURIComponent(o.subject||''));
   if(o.body) p.push('body='+encodeURIComponent(o.body));
-  return 'https://mail.google.com/mail/u/'+(o.from?o.from:'0')+'/?'+p.join('&');
+  // No account in the URL: Gmail opens in whichever Google account is signed in (use the chooser if several)
+  return 'https://mail.google.com/mail/?'+p.join('&');
 }
 function viOpenGmail(){
   const err=document.getElementById('vi-err');
